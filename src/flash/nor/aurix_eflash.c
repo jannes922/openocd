@@ -371,7 +371,7 @@ static int aurix_eflash_write(struct flash_bank *bank, const uint8_t *buffer, ui
 		return ERROR_TARGET_NOT_HALTED;
 	}
 
-	if (offset & ~(aurix_bank->page_size - 1) || count % aurix_bank->page_size != 0)
+	if ((offset & (aurix_bank->page_size - 1)) || count % aurix_bank->page_size != 0)
 		return ERROR_FLASH_DST_BREAKS_ALIGNMENT;
 
 	ret = aurix_eflash_check_busy(bank);
@@ -456,7 +456,8 @@ static void aurix_free_driver_priv(struct flash_bank *bank)
 FLASH_BANK_COMMAND_HANDLER(tc3x_flash_bank_command)
 {
 	struct aurix_eflash_bank *tc3x_bank;
-	bool is_pflash = bank->base >= 0x80000000 && bank->base < 0x81000000;
+	bool is_pflash = (bank->base >= 0x80000000 && bank->base < 0x81000000) ||
+					 (bank->base >= 0xA0000000 && bank->base < 0xA1000000);
 	bool is_ucb = bank->base == 0xAF400000;
 	bool is_dflash0 = bank->base == 0xAF000000 || bank->base == 0xAF400000;
 	bool is_dflash1 = bank->base == 0xAFC00000;
@@ -503,7 +504,7 @@ FLASH_BANK_COMMAND_HANDLER(tc3x_flash_bank_command)
 	tc3x_bank->reg_addr = 0xF8040000;
 	tc3x_bank->sts_offset = 0x10;
 	tc3x_bank->err_offset = 0x34;
-	tc3x_bank->busy_bit = is_pflash ? bank->bank_number + 2 : is_dflash0 ? 0 : 1;
+	tc3x_bank->busy_bit = is_pflash ? (((bank->base & 0x00FFFFFF) >= 0x300000) ? 3 : 2) : is_dflash0 ? 0 : 1;
 	tc3x_bank->page_bit = is_dflash ? 20 : 21;
 	tc3x_bank->page_size = is_dflash ? 8 : 32;
 	tc3x_bank->burst_size = is_dflash ? 32 : 256;

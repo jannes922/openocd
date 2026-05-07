@@ -61,6 +61,9 @@ enum gdb_output_flag {
 	GDB_OUTPUT_ALL,
 };
 
+#define GDB_NON_STOP_STOP_QUEUE_LENGTH 8
+#define GDB_NON_STOP_STOP_REPLY_SIZE 128
+
 struct target_desc_format {
 	char *tdesc;
 	uint32_t tdesc_length;
@@ -79,6 +82,11 @@ struct gdb_connection {
 	 * and gdb_put_packet(). */
 	bool busy;
 	int noack_mode;
+	bool non_stop;
+	unsigned int non_stop_stop_head;
+	unsigned int non_stop_stop_tail;
+	unsigned int non_stop_stop_count;
+	char non_stop_stop_reply[GDB_NON_STOP_STOP_QUEUE_LENGTH][GDB_NON_STOP_STOP_REPLY_SIZE];
 	/* set flag to true if you want the next stepi to return immediately.
 	 * allowing GDB to pick up a fresh set of register values from the target
 	 * without modifying the target state. */
@@ -798,10 +806,16 @@ static int gdb_output(struct command_context *context, const char *line)
 	return ERROR_OK;
 }
 
-static void gdb_signal_reply(struct target *target, struct connection *connection)
+static bool gdb_non_stop_supported(struct target *target)
+{
+	return target && target->type && target->type->name &&
+		strcmp(target->type->name, "tricore") == 0;
+}
+
+static int gdb_build_signal_reply(struct target *target, struct connection *connection,
+		char *sig_reply, size_t sig_reply_size)
 {
 	struct gdb_connection *gdb_connection = connection->priv;
-	char sig_reply[65];
 	char stop_reason[32];
 	char current_thread[25];
 	int sig_reply_len;
@@ -810,7 +824,7 @@ static void gdb_signal_reply(struct target *target, struct connection *connectio
 	rtos_update_threads(target);
 
 	if (target->debug_reason == DBG_REASON_EXIT) {
-		sig_reply_len = snprintf(sig_reply, sizeof(sig_reply), "W00");
+		sig_reply_len = snprintf(sig_reply, sig_reply_size, "W00");
 	} else {
 		struct target *ct;
 		struct rtos *rtos;
@@ -859,15 +873,92 @@ static void gdb_signal_reply(struct target *target, struct connection *connectio
 		if (rtos)
 			snprintf(current_thread, sizeof(current_thread), "thread:%" PRIx64 ";",
 					rtos->current_thread);
+		else if (gdb_connection->non_stop)
+			snprintf(current_thread, sizeof(current_thread), "thread:1;");
 
-		sig_reply_len = snprintf(sig_reply, sizeof(sig_reply), "T%2.2x%s%s",
+		sig_reply_len = snprintf(sig_reply, sig_reply_size, "T%2.2x%s%s",
 				signal_var, stop_reason, current_thread);
 
 		gdb_connection->ctrl_c = false;
 	}
 
+	return sig_reply_len;
+}
+
+static void gdb_signal_reply(struct target *target, struct connection *connection)
+{
+	struct gdb_connection *gdb_connection = connection->priv;
+	char sig_reply[65];
+	int sig_reply_len = gdb_build_signal_reply(target, connection, sig_reply, sizeof(sig_reply));
+
 	gdb_put_packet(connection, sig_reply, sig_reply_len);
 	gdb_connection->frontend_state = TARGET_HALTED;
+}
+
+static void gdb_stop_notification(struct connection *connection, const char *stop_reply)
+{
+	unsigned char checksum = 0;
+	char packet[160];
+
+	int len = snprintf(packet, sizeof(packet), "%%Stop:%s", stop_reply);
+	if (len < 0 || (size_t)len >= sizeof(packet) - 3) {
+		LOG_ERROR("non-stop stop reply too large for notification");
+		return;
+	}
+
+	for (int i = 1; i < len; i++)
+		checksum += packet[i];
+
+	len += snprintf(packet + len, sizeof(packet) - len, "#%2.2x", checksum);
+	gdb_write(connection, packet, len);
+}
+
+static void gdb_non_stop_clear_stop_queue(struct gdb_connection *gdb_connection)
+{
+	gdb_connection->non_stop_stop_head = 0;
+	gdb_connection->non_stop_stop_tail = 0;
+	gdb_connection->non_stop_stop_count = 0;
+	for (unsigned int i = 0; i < GDB_NON_STOP_STOP_QUEUE_LENGTH; i++)
+		gdb_connection->non_stop_stop_reply[i][0] = '\0';
+}
+
+static int gdb_non_stop_queue_stop_reply(struct connection *connection, const char *stop_reply)
+{
+	struct gdb_connection *gdb_connection = connection->priv;
+	bool notify = gdb_connection->non_stop_stop_count == 0;
+
+	if (gdb_connection->non_stop_stop_count >= GDB_NON_STOP_STOP_QUEUE_LENGTH) {
+		LOG_ERROR("non-stop stop queue full; dropping stop reply");
+		return ERROR_FAIL;
+	}
+
+	snprintf(gdb_connection->non_stop_stop_reply[gdb_connection->non_stop_stop_tail],
+			GDB_NON_STOP_STOP_REPLY_SIZE, "%s", stop_reply);
+	gdb_connection->non_stop_stop_tail =
+		(gdb_connection->non_stop_stop_tail + 1) % GDB_NON_STOP_STOP_QUEUE_LENGTH;
+	gdb_connection->non_stop_stop_count++;
+
+	if (notify)
+		gdb_stop_notification(connection, stop_reply);
+
+	return ERROR_OK;
+}
+
+static bool gdb_non_stop_send_next_stop_reply(struct connection *connection)
+{
+	struct gdb_connection *gdb_connection = connection->priv;
+
+	if (gdb_connection->non_stop_stop_count == 0)
+		return false;
+
+	const char *stop_reply = gdb_connection->non_stop_stop_reply[gdb_connection->non_stop_stop_head];
+	gdb_put_packet(connection, stop_reply, strlen(stop_reply));
+	gdb_connection->non_stop_stop_reply[gdb_connection->non_stop_stop_head][0] = '\0';
+	gdb_connection->non_stop_stop_head =
+		(gdb_connection->non_stop_stop_head + 1) % GDB_NON_STOP_STOP_QUEUE_LENGTH;
+	gdb_connection->non_stop_stop_count--;
+
+	return true;
 }
 
 static void gdb_fileio_reply(struct target *target, struct connection *connection)
@@ -975,6 +1066,21 @@ static void gdb_frontend_halted(struct target *target, struct connection *connec
 		/* stop forwarding log packets! */
 		gdb_connection->output_flag = GDB_OUTPUT_NO;
 
+		if (gdb_connection->non_stop) {
+			if (target_get_gdb_fileio_info(target, target->fileio_info) == ERROR_OK) {
+				gdb_fileio_reply(target, connection);
+				return;
+			}
+
+			char stop_reply[GDB_NON_STOP_STOP_REPLY_SIZE];
+			int sig_reply_len = gdb_build_signal_reply(target, connection,
+					stop_reply, sizeof(stop_reply));
+			if (sig_reply_len > 0)
+				gdb_non_stop_queue_stop_reply(connection, stop_reply);
+			gdb_connection->frontend_state = TARGET_HALTED;
+			return;
+		}
+
 		/* check fileio first */
 		if (target_get_gdb_fileio_info(target, target->fileio_info) == ERROR_OK)
 			gdb_fileio_reply(target, connection);
@@ -1027,6 +1133,8 @@ static int gdb_new_connection(struct connection *connection)
 	gdb_connection->closed = false;
 	gdb_connection->busy = false;
 	gdb_connection->noack_mode = 0;
+	gdb_connection->non_stop = false;
+	gdb_non_stop_clear_stop_queue(gdb_connection);
 	gdb_connection->sync = false;
 	gdb_connection->mem_write_error = false;
 	gdb_connection->attached = true;
@@ -1185,8 +1293,23 @@ static int gdb_last_signal_packet(struct connection *connection,
 
 	signal_var = gdb_last_signal(target);
 
-	snprintf(sig_reply, 4, "S%2.2x", signal_var);
-	gdb_put_packet(connection, sig_reply, 3);
+	if (gdb_con->non_stop) {
+		if (gdb_non_stop_send_next_stop_reply(connection))
+			return ERROR_OK;
+
+		if (target->state == TARGET_RUNNING) {
+			gdb_put_packet(connection, "OK", 2);
+			return ERROR_OK;
+		}
+
+		char stop_reply[GDB_NON_STOP_STOP_REPLY_SIZE];
+		int stop_reply_len = gdb_build_signal_reply(target, connection,
+				stop_reply, sizeof(stop_reply));
+		gdb_put_packet(connection, stop_reply, stop_reply_len);
+	} else {
+		snprintf(sig_reply, 4, "S%2.2x", signal_var);
+		gdb_put_packet(connection, sig_reply, 3);
+	}
 
 	return ERROR_OK;
 }
@@ -1768,6 +1891,7 @@ static int gdb_step_continue_packet(struct connection *connection,
 static int gdb_breakpoint_watchpoint_packet(struct connection *connection,
 		char const *packet, int packet_size)
 {
+	struct gdb_connection *gdb_connection = connection->priv;
 	struct target *target = get_available_target_from_connection(connection);
 	int type;
 	enum breakpoint_type bp_type = BKPT_SOFT /* dummy init to avoid warning */;
@@ -1798,6 +1922,13 @@ static int gdb_breakpoint_watchpoint_packet(struct connection *connection,
 
 	if (gdb_breakpoint_override && ((bp_type == BKPT_SOFT) || (bp_type == BKPT_HARD)))
 		bp_type = gdb_breakpoint_override_type;
+
+	if (gdb_connection->non_stop && target->state == TARGET_RUNNING
+			&& type == 0 && bp_type == BKPT_SOFT
+			&& strcmp(target->type->name, "tricore") == 0) {
+		LOG_TARGET_DEBUG(target, "using hardware breakpoint for live non-stop Z0 request");
+		bp_type = BKPT_HARD;
+	}
 
 	if (*separator != ',') {
 		LOG_ERROR("incomplete breakpoint/watchpoint packet received, dropping connection");
@@ -2742,6 +2873,10 @@ static int gdb_generate_thread_list(struct target *target, char **thread_list_ou
 			xml_printf(&retval, &thread_list, &pos, &size,
 				   "</thread>\n");
 		}
+	} else {
+		xml_printf(&retval, &thread_list, &pos, &size,
+			   "<thread id=\"1\" name=\"%s\">%s</thread>\n",
+			   target_name(target), target_name(target));
 	}
 
 	xml_printf(&retval, &thread_list, &pos, &size,
@@ -2942,10 +3077,11 @@ static int gdb_query_packet(struct connection *connection,
 			&buffer,
 			&pos,
 			&size,
-			"PacketSize=%x;qXfer:memory-map:read%c;qXfer:features:read%c;qXfer:threads:read+;QStartNoAckMode+;vContSupported+",
+			"PacketSize=%x;qXfer:memory-map:read%c;qXfer:features:read%c;qXfer:threads:read+;QStartNoAckMode+%s;vContSupported+",
 			GDB_BUFFER_SIZE,
 			(gdb_use_memory_map && (flash_get_bank_count() > 0)) ? '+' : '-',
-			gdb_target_desc_supported ? '+' : '-');
+			gdb_target_desc_supported ? '+' : '-',
+			gdb_non_stop_supported(target) ? ";QNonStop+" : "");
 
 		if (retval != ERROR_OK) {
 			gdb_send_error(connection, 01);
@@ -3025,6 +3161,36 @@ static int gdb_query_packet(struct connection *connection,
 		gdb_connection->noack_mode = 1;
 		gdb_put_packet(connection, "OK", 2);
 		return ERROR_OK;
+	} else if (strncmp(packet, "QNonStop:", 9) == 0) {
+		if (packet[9] == '1') {
+			if (!gdb_non_stop_supported(target)) {
+				gdb_put_packet(connection, "", 0);
+				return ERROR_OK;
+			}
+			gdb_connection->non_stop = true;
+			gdb_non_stop_clear_stop_queue(gdb_connection);
+			gdb_put_packet(connection, "OK", 2);
+			return ERROR_OK;
+		}
+		if (packet[9] == '0') {
+			int retval = ERROR_OK;
+
+			if (gdb_connection->non_stop && target->state == TARGET_RUNNING) {
+				gdb_connection->frontend_state = TARGET_HALTED;
+				retval = target_halt(target);
+				if (retval == ERROR_OK)
+					retval = target_poll(target);
+				if (retval != ERROR_OK)
+					return gdb_error(connection, retval);
+			}
+
+			gdb_connection->non_stop = false;
+			gdb_non_stop_clear_stop_queue(gdb_connection);
+			gdb_put_packet(connection, "OK", 2);
+			return ERROR_OK;
+		}
+		gdb_send_error(connection, EINVAL);
+		return ERROR_OK;
 	} else if (target->type->gdb_query_custom) {
 		char *buffer = NULL;
 		int ret = target->type->gdb_query_custom(target, packet, &buffer);
@@ -3081,6 +3247,9 @@ static bool gdb_handle_vcont_packet(struct connection *connection, const char *p
 		 */
 		gdb_connection->frontend_state = TARGET_RUNNING;
 		target_call_event_callbacks(target, TARGET_EVENT_GDB_START);
+
+		if (gdb_connection->non_stop)
+			gdb_put_packet(connection, "OK", 2);
 
 		return true;
 	}
@@ -3211,8 +3380,18 @@ static bool gdb_handle_vcont_packet(struct connection *connection, const char *p
 			retval = target_poll(ct);
 			if (retval != ERROR_OK)
 				LOG_TARGET_DEBUG(ct, "error polling target after successful step");
-			/* send back signal information */
-			gdb_signal_reply(ct, connection);
+			if (gdb_connection->non_stop) {
+				char stop_reply[GDB_NON_STOP_STOP_REPLY_SIZE];
+				int sig_reply_len = gdb_build_signal_reply(ct, connection,
+						stop_reply, sizeof(stop_reply));
+				gdb_put_packet(connection, "OK", 2);
+				if (sig_reply_len > 0)
+					gdb_non_stop_queue_stop_reply(connection, stop_reply);
+				gdb_connection->frontend_state = TARGET_HALTED;
+			} else {
+				/* send back signal information */
+				gdb_signal_reply(ct, connection);
+			}
 			/* stop forwarding log packets! */
 			gdb_connection->output_flag = GDB_OUTPUT_NO;
 		} else
@@ -3322,6 +3501,13 @@ static int gdb_v_packet(struct connection *connection,
 	int result;
 
 	struct target *target = get_available_target_from_connection(connection);
+
+	if (strncmp(packet, "vStopped", 8) == 0) {
+		if (!gdb_non_stop_send_next_stop_reply(connection))
+			gdb_put_packet(connection, "OK", 2);
+
+		return ERROR_OK;
+	}
 
 	if (strncmp(packet, "vCont", 5) == 0) {
 		bool handled;
