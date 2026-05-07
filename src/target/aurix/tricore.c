@@ -431,7 +431,7 @@ int tricore_halt(struct target *target)
 		return ERROR_OK;
 	}
 
-	ret = ocmts_io_write_u32(tricore->ocmts, tricore_get_reg_addr(target, TRICORE_DBGSR), 0x6);
+	ret = ocmts_io_write_u32(tricore->ocmts, tricore_get_reg_addr(target, TRICORE_DBGSR), 0x16);
 	if (ret) {
 		LOG_TARGET_ERROR(target, "Failed to halt target");
 		return ret;
@@ -881,7 +881,7 @@ static int tricore_event_set(struct target *target, uint8_t event_id)
 	if (event->enable) {
 		if (event->compare == TRICORE_EVENT_RANGE && !event2->enable)
 			return ERROR_FAIL;
-		trxevt |= (event->bbm << 3) | (event->type << 12) | (event->compare << 13) | (event->access << 27);
+		trxevt |= (1 << 5) | (event->bbm << 3) | (event->type << 12) | (event->compare << 13) | (event->access << 27);
 		if (tricore->version == TRICORE_1_8)
 			trxevt |= 1;
 		else
@@ -977,20 +977,36 @@ int tricore_unset_breakpoint(struct target *target, struct breakpoint *breakpoin
 {
 	struct tricore_info *tricore = target_to_tricore(target);
 	uint8_t event_id = breakpoint->number;
+	bool event_enabled;
+	bool linked_enabled = false;
+	bool linked_valid;
 	int ret = ERROR_OK;
+
+	if (event_id >= TRICORE_NUM_EVENTS) {
+		LOG_TARGET_ERROR(target, "Invalid breakpoint event ID %d", event_id);
+		return ERROR_FAIL;
+	}
 
 	if (!tricore->events[event_id].enable) {
 		LOG_TARGET_WARNING(target, "Breakpoint at 0x%" PRIx64 " already disabled", breakpoint->address);
 		return ERROR_OK;
 	}
 
-	/* Disable the event */
+	event_enabled = tricore->events[event_id].enable;
+	linked_valid = breakpoint->linked_brp < TRICORE_NUM_EVENTS;
+	if (linked_valid)
+		linked_enabled = tricore->events[breakpoint->linked_brp].enable;
+
+	/* Disable the cached event only for the hardware clear transaction. */
 	tricore->events[event_id].enable = false;
-	if (breakpoint->linked_brp < TRICORE_NUM_EVENTS)
+	if (linked_valid)
 		tricore->events[breakpoint->linked_brp].enable = false;
 
 	ret = tricore_event_set(target, event_id);
 	if (ret) {
+		tricore->events[event_id].enable = event_enabled;
+		if (linked_valid)
+			tricore->events[breakpoint->linked_brp].enable = linked_enabled;
 		LOG_TARGET_ERROR(target, "Failed to unset breakpoint at 0x%" PRIx64, breakpoint->address);
 		return ret;
 	}
@@ -1046,9 +1062,8 @@ int tricore_add_breakpoint(struct target *target, struct breakpoint *breakpoint)
 	return tricore_set_breakpoint(target, breakpoint, true);
 }
 
-/* remove breakpoint. hw will only be updated if the target
- * is currently halted.
- * However, this method can be invoked on unresponsive targets.
+/* remove breakpoint. OCDS trigger registers are reachable through OCMTS while
+ * the core is running, so clear the hardware entry immediately.
  */
 int tricore_remove_breakpoint(struct target *target, struct breakpoint *breakpoint)
 {
@@ -1130,16 +1145,13 @@ int tricore_add_watchpoint(struct target *target, struct watchpoint *watchpoint)
 		event2->enable = true;
 	}
 
-	/* Write to hardware if target is halted */
-	if (target->state == TARGET_HALTED) {
-		ret = tricore_event_set(target, event_id);
-		if (ret) {
-			event->enable = false;
-			if (watchpoint->length > 4)
-				tricore->events[event_id + 1].enable = false;
-			LOG_TARGET_ERROR(target, "Failed to set watchpoint at 0x%" PRIx64, watchpoint->address);
-			return ret;
-		}
+	ret = tricore_event_set(target, event_id);
+	if (ret) {
+		event->enable = false;
+		if (watchpoint->length > 4)
+			tricore->events[event_id + 1].enable = false;
+		LOG_TARGET_ERROR(target, "Failed to set watchpoint at 0x%" PRIx64, watchpoint->address);
+		return ret;
 	}
 
 	watchpoint->is_set = true;
@@ -1148,14 +1160,14 @@ int tricore_add_watchpoint(struct target *target, struct watchpoint *watchpoint)
 	return ERROR_OK;
 }
 
-/* remove watchpoint. hw will only be updated if the target
- * is currently halted.
- * However, this method can be invoked on unresponsive targets.
+/* remove watchpoint. OCDS trigger registers are reachable through OCMTS while
+ * the core is running, so clear the hardware entry immediately.
  */
 int tricore_remove_watchpoint(struct target *target, struct watchpoint *watchpoint)
 {
 	struct tricore_info *tricore = target_to_tricore(target);
 	uint8_t event_id = watchpoint->number;
+	bool range = watchpoint->length > 4;
 	int ret = ERROR_OK;
 
 	if (!watchpoint->is_set) {
@@ -1163,43 +1175,44 @@ int tricore_remove_watchpoint(struct target *target, struct watchpoint *watchpoi
 		return ERROR_OK;
 	}
 
-	if (event_id >= TRICORE_NUM_EVENTS || !tricore->events[event_id].enable) {
+	if (event_id >= TRICORE_NUM_EVENTS || (range && (event_id + 1) >= TRICORE_NUM_EVENTS)) {
 		LOG_TARGET_WARNING(target, "Invalid watchpoint event ID %d", event_id);
-		return ERROR_OK;
+		return ERROR_FAIL;
 	}
 
-	/* Disable the event */
+	if (!tricore->events[event_id].enable)
+		LOG_TARGET_WARNING(target, "Watchpoint at 0x%" PRIx64 " already disabled in cache", watchpoint->address);
+
+	ret = ocmts_io_write_u32(tricore->ocmts, tricore_get_reg_addr(target, TRICORE_TRXEVT(event_id)), 0);
+	if (ret) {
+		LOG_TARGET_ERROR(target, "Failed to clear TRxEVT[%d]", event_id);
+		return ret;
+	}
+
+	ret = ocmts_io_write_u32(tricore->ocmts, tricore_get_reg_addr(target, TRICORE_TRXADR(event_id)), 0);
+	if (ret) {
+		LOG_TARGET_ERROR(target, "Failed to clear TRxADR[%d]", event_id);
+		return ret;
+	}
+
+	/* Clear second event for range watchpoints */
+	if (range) {
+		ret = ocmts_io_write_u32(tricore->ocmts, tricore_get_reg_addr(target, TRICORE_TRXEVT(event_id + 1)), 0);
+		if (ret) {
+			LOG_TARGET_ERROR(target, "Failed to clear TRxEVT[%d]", event_id + 1);
+			return ret;
+		}
+
+		ret = ocmts_io_write_u32(tricore->ocmts, tricore_get_reg_addr(target, TRICORE_TRXADR(event_id + 1)), 0);
+		if (ret) {
+			LOG_TARGET_ERROR(target, "Failed to clear TRxADR[%d]", event_id + 1);
+			return ret;
+		}
+	}
+
 	tricore->events[event_id].enable = false;
-
-	/* If it's a range watchpoint, disable the second event too */
-	if (watchpoint->length > 4 && (event_id + 1) < TRICORE_NUM_EVENTS)
+	if (range)
 		tricore->events[event_id + 1].enable = false;
-
-	/* Clear hardware registers if target is halted */
-	if (target->state == TARGET_HALTED) {
-		ret = ocmts_io_write_u32(tricore->ocmts, tricore_get_reg_addr(target, TRICORE_TRXEVT(event_id)), 0);
-		if (ret) {
-			LOG_TARGET_ERROR(target, "Failed to clear TRxEVT[%d]", event_id);
-			return ret;
-		}
-
-		ret = ocmts_io_write_u32(tricore->ocmts, tricore_get_reg_addr(target, TRICORE_TRXADR(event_id)), 0);
-		if (ret) {
-			LOG_TARGET_ERROR(target, "Failed to clear TRxADR[%d]", event_id);
-			return ret;
-		}
-
-		/* Clear second event for range watchpoints */
-		if (watchpoint->length > 4) {
-			ret = ocmts_io_write_u32(tricore->ocmts, tricore_get_reg_addr(target, TRICORE_TRXEVT(event_id + 1)), 0);
-			if (ret)
-				LOG_TARGET_ERROR(target, "Failed to clear TRxEVT[%d]", event_id + 1);
-
-			ret = ocmts_io_write_u32(tricore->ocmts, tricore_get_reg_addr(target, TRICORE_TRXADR(event_id + 1)), 0);
-			if (ret)
-				LOG_TARGET_ERROR(target, "Failed to clear TRxADR[%d]", event_id + 1);
-		}
-	}
 
 	watchpoint->is_set = false;
 	LOG_TARGET_DEBUG(target, "Watchpoint removed at 0x%" PRIx64, watchpoint->address);

@@ -11,6 +11,7 @@
 
 #include "rtos.h"
 #include "target/target.h"
+#include "target/target_type.h"
 #include "target/smp.h"
 #include "helper/log.h"
 #include "helper/binarybuffer.h"
@@ -355,6 +356,8 @@ done:
 int rtos_thread_packet(struct connection *connection, char const *packet, int packet_size)
 {
 	struct target *target = get_target_from_connection(connection);
+	bool bare_metal_thread = !target->rtos && target->type && target->type->name &&
+		strcmp(target->type->name, "tricore") == 0;
 
 	if (strncmp(packet, "qThreadExtraInfo,", 17) == 0) {
 		if ((target->rtos) && (target->rtos->thread_details) &&
@@ -440,7 +443,9 @@ int rtos_thread_packet(struct connection *connection, char const *packet, int pa
 				gdb_put_packet(connection, out_str, strlen(out_str));
 				free(out_str);
 			}
-		} else
+		} else if (bare_metal_thread)
+			gdb_put_packet(connection, "m1", 2);
+		else
 			gdb_put_packet(connection, "l", 1);
 
 		return ERROR_OK;
@@ -464,14 +469,19 @@ int rtos_thread_packet(struct connection *connection, char const *packet, int pa
 			int size;
 			size = snprintf(buffer, 19, "QC%016" PRIx64, target->rtos->current_thread);
 			gdb_put_packet(connection, buffer, size);
-		} else
+		} else if (bare_metal_thread)
+			gdb_put_packet(connection, "QC1", 3);
+		else
 			gdb_put_packet(connection, "QC0", 3);
 		return ERROR_OK;
 	} else if (packet[0] == 'T') {	/* Is thread alive? */
 		threadid_t threadid;
 		int found = -1;
 		sscanf(packet, "T%" SCNx64, &threadid);
-		if ((target->rtos) && (target->rtos->thread_details)) {
+		if (bare_metal_thread) {
+			if (threadid == 1 || threadid == 0)
+				found = 0;
+		} else if (target->rtos && target->rtos->thread_details) {
 			int thread_num;
 			for (thread_num = 0; thread_num < target->rtos->thread_count; thread_num++) {
 				if (target->rtos->thread_details[thread_num].threadid == threadid) {

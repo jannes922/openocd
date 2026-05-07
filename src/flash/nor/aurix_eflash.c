@@ -861,7 +861,10 @@ FLASH_BANK_COMMAND_HANDLER(tc3x_flash_bank_command)
 	tc3x_bank->fsi_addr = 0xF8030000;
 	tc3x_bank->sts_offset = 0x10;
 	tc3x_bank->err_offset = 0x34;
-	tc3x_bank->busy_bit = is_pflash ? bank->bank_number + 2 : is_dflash0 ? 0 : 1;
+	/* Each PFLASH bank occupies a fixed 3 MByte address window across the whole
+	 * TC3xx family (PF0..PF5 based at index * 3 MByte); the Flash Status Register
+	 * exposes PFxBUSY at bit (x + 2). DFLASH uses D0BUSY/D1BUSY at bits 0/1. */
+	tc3x_bank->busy_bit = is_pflash ? (2 + bank_base / (3 * 1024 * 1024)) : is_dflash0 ? 0 : 1;
 	tc3x_bank->page_bit = is_dflash ? 20 : 21;
 	tc3x_bank->page_size = is_dflash ? 8 : 32;
 	tc3x_bank->burst_size = is_dflash ? 32 : 256;

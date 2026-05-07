@@ -1353,7 +1353,7 @@ int target_remove_breakpoint(struct target *target,
 int target_add_watchpoint(struct target *target,
 		struct watchpoint *watchpoint)
 {
-	if (target->state != TARGET_HALTED) {
+	if (target->state != TARGET_HALTED && strcmp(target->type->name, "tricore") != 0) {
 		LOG_TARGET_ERROR(target, "not halted (add watchpoint)");
 		return ERROR_TARGET_NOT_HALTED;
 	}
